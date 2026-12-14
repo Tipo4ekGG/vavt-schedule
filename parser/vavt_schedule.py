@@ -201,6 +201,35 @@ def _parse_table(page, table, gkey: str, year: int, days: dict) -> None:
             if m:
                 day_cells.append((c, m))
 
+    # У последнего дня таблицы нижняя граница может оказаться на следующей
+    # странице. find_tables() тогда не возвращает ячейку дня, хотя время и
+    # занятия распознаны. Восстанавливаем пропущенную дату из самого PDF.
+    slots.sort(key=lambda s: s["y"][0])
+    if day_cells:
+        day_left = min(c[0] for c, _ in day_cells)
+        day_right = max(c[2] for c, _ in day_cells)
+        blocks = []
+        for slot in slots:
+            if not blocks or slot["start"] <= blocks[-1][-1]["start"]:
+                blocks.append([])
+            blocks[-1].append(slot)
+        for block in blocks:
+            top = block[0]["y"][0]
+            bottom = block[-1]["y"][1]
+            if any(top - 1 <= c[1] < bottom - 1 for c, _ in day_cells):
+                continue
+            bbox = (day_left, top, day_right, bottom)
+            label = text_of(bbox)
+            m = DAY_RE.match(label)
+            if m and len(re.findall(r"(?:Пн|Вт|Ср|Чт|Пт|Сб|Вс)\s+\d{1,2}\.\d{1,2}", label)) == 1:
+                date = dt.date(year, int(m.group(3)), int(m.group(2)))
+                if WEEKDAYS[date.weekday()] == m.group(1):
+                    day_cells.append((bbox, m))
+                    print(f"Восстановлена граница дня: {m.group(1)} {date:%d.%m.%Y}", file=sys.stderr)
+                    continue
+            # Не приписываем новый блок времени предыдущему дню наугад.
+            raise ValueError(f"Не удалось определить дату блока занятий: {label!r}")
+
     day_cells.sort(key=lambda cm: cm[0][1])
 
     def day_for(y0, y1):
@@ -370,6 +399,16 @@ def diff_lessons(date: str, old: list, new: list) -> list:
 def find_changes(old: dict, new: dict) -> list:
     """Сравнивает только недели, которые есть и в старой, и в новой версии."""
     common = {w["start"] for w in old.get("weeks", [])} & {w["start"] for w in new.get("weeks", [])}
+    # Не считать исправление ранее ошибочно объединённых дней переносами
+    # и отменами: старые данные с пересекающимися сетками недостоверны.
+    for w in old.get("weeks", []):
+        if w["start"] not in common:
+            continue
+        for day in w.get("days", []):
+            slots = sorted({(l["start"], l["end"]) for l in day.get("lessons", [])})
+            if any(a[0] != b[0] and a[1] > b[0] for a, b in zip(slots, slots[1:])):
+                common.discard(w["start"])
+                break
     # неделя, которая внезапно разобралась пустой, — скорее сбой разбора, а не отмена всех пар
     for w in new.get("weeks", []):
         if w["start"] in common and not w.get("days"):
